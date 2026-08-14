@@ -1,6 +1,7 @@
 package com.ninjasquad.springmockk
 
 import java.lang.ref.WeakReference
+import java.util.concurrent.CopyOnWriteArrayList
 
 
 /**
@@ -32,9 +33,9 @@ enum class MockkClear {
     NONE;
 
     companion object {
-        private data class MockkClearEntry(
+        private class MockkClearEntry(
             val mockRef: WeakReference<Any>,
-            var clearMode: MockkClear
+            @Volatile var clearMode: MockkClear
         )
 
         // An identity hashmap would be more efficient and was used before.
@@ -43,14 +44,23 @@ enum class MockkClear {
         // A weak hashmap would be ideal, but it uses equals and hashCode, which would cause hashCode() to be called on the mocks,
         // and confirmVerified calls to fail. See https://github.com/Ninja-Squad/springmockk/issues/27
         // and see MockkClearIntegrationTests
-        private val entries = mutableListOf<MockkClearEntry>()
+        //
+        // This registry is JVM-global, and both of its operations run concurrently when test classes execute in
+        // parallel: loading an application context calls set() for every mock bean it creates, while every test
+        // method of every already loaded context calls get() for the singletons of that context. A plain list
+        // therefore fails with a ConcurrentModificationException. Reads vastly outnumber writes, so the registry
+        // is a CopyOnWriteArrayList (iteration never sees a concurrent mutation) and the read-modify-write in
+        // set() is serialized on the list.
+        private val entries = CopyOnWriteArrayList<MockkClearEntry>()
 
         internal fun set(mock: Any, clear: MockkClear) {
             require(mock.isMockOrSpy) { "Only mocks can be cleared" }
-            // Using === is important here to not call equals() on the mock.
-            val entry = entries.firstOrNull { it.mockRef.refersTo(mock) }?.apply { clearMode = clear }
-            if (entry == null) {
-                entries.add(MockkClearEntry(WeakReference(mock), clear))
+            synchronized(entries) {
+                // Using refersTo is important here to not call equals() on the mock.
+                val entry = entries.firstOrNull { it.mockRef.refersTo(mock) }?.apply { clearMode = clear }
+                if (entry == null) {
+                    entries.add(MockkClearEntry(WeakReference(mock), clear))
+                }
             }
         }
 
